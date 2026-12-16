@@ -1,0 +1,11 @@
+torch
+torchvision
+timm>=1.0.0
+faiss-cpu
+scikit-learn
+scipy
+opencv-python
+Pillow
+matplotlib
+tqdm
+pyyaml

@@ -1,0 +1,9 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+data/
+results/
+*.onnx
+*.pth
+*.pt
