@@ -9,3 +9,6 @@ Pillow
 matplotlib
 tqdm
 pyyaml
+onnx
+onnxruntime
+psutil
