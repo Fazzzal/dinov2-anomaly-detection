@@ -7,3 +7,4 @@ results/
 *.pth
 *.pt
 demo/
+!demo/models/*.onnx
