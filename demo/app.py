@@ -10,8 +10,9 @@ import streamlit as st
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
-MODEL_DIR = Path(__file__).parent / "models"
-
+APP_DIR = Path(__file__).parent
+MODEL_DIR = APP_DIR / "models"
+SAMPLE_DIR = APP_DIR / "samples" / "bottle"
 PATCH_SIZE = 14
 
 
@@ -19,6 +20,14 @@ def discover_models() -> dict[str, Path]:
     if not MODEL_DIR.exists():
         return {}
     return {p.name: p for p in sorted(MODEL_DIR.glob("*.onnx"))}
+
+
+def discover_samples() -> tuple[list[Path], list[Path]]:
+    norm_dir = SAMPLE_DIR / "normal"
+    def_dir = SAMPLE_DIR / "defect"
+    normals = sorted(norm_dir.glob("*.jpg")) + sorted(norm_dir.glob("*.png")) if norm_dir.exists() else []
+    defects = sorted(def_dir.glob("*.jpg")) + sorted(def_dir.glob("*.png")) if def_dir.exists() else []
+    return normals, defects
 
 
 @st.cache_resource(show_spinner="Loading ONNX Runtime session...")
@@ -30,7 +39,6 @@ def load_session(model_path: str) -> tuple[ort.InferenceSession, str, str, int]:
     )
     inp = session.get_inputs()[0]
     out = session.get_outputs()[0]
-    # Infer baked static resolution (e.g. 224 or 448) from ONNX input shape
     img_size = int(inp.shape[2]) if isinstance(inp.shape[2], int) else 224
     return session, inp.name, out.name, img_size
 
@@ -160,10 +168,18 @@ st.set_page_config(page_title="DINOv2 Industrial Anomaly Detection", layout="wid
 st.title("DINOv2 Industrial Anomaly Detection (ONNX Runtime)")
 st.caption("Few-Shot PatchCore (FAISS) & Zero-Shot Mutual Scoring (MuSc) running on CPU via ONNX Runtime.")
 
+if "use_sample_fewshot" not in st.session_state:
+    st.session_state.use_sample_fewshot = False
+if "use_sample_zeroshot" not in st.session_state:
+    st.session_state.use_sample_zeroshot = False
+
 models = discover_models()
 if not models:
-    st.error("No `.onnx` model files found in `models/`. Copy your exported FP32/INT8 ONNX models into `models/` and restart.")
+    st.error("No `.onnx` model files found in `demo/models/`. Copy your exported ONNX model there and restart.")
     st.stop()
+
+sample_normals, sample_defects = discover_samples()
+has_samples = len(sample_normals) >= 4 and len(sample_defects) >= 1
 
 with st.sidebar:
     st.header("Configuration")
@@ -180,6 +196,15 @@ with st.sidebar:
 session, input_name, output_name, img_size = load_session(str(model_path))
 
 if mode.startswith("Few-Shot"):
+    if has_samples:
+        b1, b2 = st.columns([2, 1])
+        with b1:
+            if st.button("Load Sample MVTec Bottle Images (4-Shot)", type="primary", use_container_width=True):
+                st.session_state.use_sample_fewshot = True
+        with b2:
+            if st.session_state.use_sample_fewshot and st.button("Clear Samples", use_container_width=True):
+                st.session_state.use_sample_fewshot = False
+
     col_up1, col_up2 = st.columns(2)
     with col_up1:
         ref_files = st.file_uploader(
@@ -194,10 +219,23 @@ if mode.startswith("Few-Shot"):
             accept_multiple_files=False,
         )
 
+    ref_imgs, test_img, test_label = None, None, ""
     if ref_files and test_file:
         ref_imgs = [Image.open(f) for f in ref_files]
         test_img = Image.open(test_file)
+        test_label = test_file.name
+    elif st.session_state.use_sample_fewshot and has_samples:
+        ref_paths = sample_normals[:4]
+        test_options = {f"Defect: {p.stem}": p for p in sample_defects}
+        if len(sample_normals) >= 5:
+            test_options[f"Normal: {sample_normals[4].stem}"] = sample_normals[4]
 
+        selected_test = st.selectbox("Sample Test Image (4 normal references loaded)", list(test_options.keys()))
+        ref_imgs = [Image.open(p) for p in ref_paths]
+        test_img = Image.open(test_options[selected_test])
+        test_label = selected_test
+
+    if ref_imgs and test_img:
         score, amap, resized_test, fit_ms, inf_ms = run_fewshot(
             session, input_name, output_name, ref_imgs, test_img, img_size, k_neighbors, sigma
         )
@@ -208,34 +246,59 @@ if mode.startswith("Few-Shot"):
         m3.metric("Throughput", f"{1000.0 / inf_ms:.1f} FPS")
         m4.metric("Memory Bank Fit", f"{fit_ms:.0f} ms ({len(ref_imgs)}-shot)")
 
+        vmin, vmax = float(amap.min()), float(amap.max())
+        if vmax <= vmin:
+            vmax = vmin + 1e-4
+
         thresh = st.slider(
             "Defect Mask Threshold",
-            float(amap.min()),
-            float(amap.max()),
+            vmin,
+            vmax,
             float(np.percentile(amap, 95)),
-            step=0.005,
+            step=max((vmax - vmin) / 100.0, 0.001),
         )
 
-        overlay = render_overlay(resized_test, amap, float(amap.min()), float(amap.max()), alpha=alpha)
+        overlay = render_overlay(resized_test, amap, vmin, vmax, alpha=alpha)
         binary_mask = ((amap >= thresh).astype(np.uint8)) * 255
 
         c1, c2, c3 = st.columns(3)
-        c1.image(resized_test, caption=f"Test Input ({img_size}x{img_size})", use_container_width=True)
+        c1.image(resized_test, caption=f"Test Input: {test_label} ({img_size}x{img_size})", use_container_width=True)
         c2.image(overlay, caption="Anomaly Heatmap Overlay", use_container_width=True)
         c3.image(binary_mask, caption=f"Predicted Defect Mask (>= {thresh:.3f})", use_container_width=True)
     else:
-        st.info("Upload at least 1 normal reference image and 1 test image to run inspection.")
+        st.info("Click **Load Sample MVTec Bottle Images** above, or upload your own normal reference and test images.")
 
 else:
+    if has_samples:
+        b1, b2 = st.columns([2, 1])
+        with b1:
+            if st.button(
+                f"Load Sample MVTec Bottle Batch ({len(sample_normals)} normal + {len(sample_defects)} defective)",
+                type="primary",
+                use_container_width=True,
+            ):
+                st.session_state.use_sample_zeroshot = True
+        with b2:
+            if st.session_state.use_sample_zeroshot and st.button("Clear Sample Batch", use_container_width=True):
+                st.session_state.use_sample_zeroshot = False
+
     batch_files = st.file_uploader(
         "Upload an Unlabeled Batch (4+ images, mostly normal with optional defects)",
         type=["png", "jpg", "jpeg"],
         accept_multiple_files=True,
     )
+
+    imgs, names = None, None
     if batch_files and len(batch_files) >= 3:
         imgs = [Image.open(f) for f in batch_files]
         names = [f.name for f in batch_files]
+    elif st.session_state.use_sample_zeroshot and has_samples:
+        sample_batch = sample_normals + sample_defects
+        imgs = [Image.open(p) for p in sample_batch]
+        names = [p.stem for p in sample_batch]
+        st.caption("Running 0-shot MuSc on unlabeled sample batch (ground-truth filenames shown only for verification).")
 
+    if imgs and names:
         scores, amaps, resized_imgs, total_ms = run_zeroshot_musc(
             session, input_name, output_name, imgs, img_size, sigma=sigma
         )
@@ -259,4 +322,4 @@ else:
                     use_container_width=True,
                 )
     else:
-        st.info("Upload at least 3 unlabeled images of the same object category to run Zero-Shot MuSc.")
+        st.info("Click **Load Sample MVTec Bottle Batch** above, or upload at least 3 unlabeled images of the same object.")
